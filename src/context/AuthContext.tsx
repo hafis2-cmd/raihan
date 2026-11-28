@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { auth, db, isFirebaseConfigured } from '../firebase';
 import { 
   onAuthStateChanged, 
@@ -16,6 +16,7 @@ import {
   serverTimestamp 
 } from 'firebase/firestore';
 import { ADMIN_EMAIL, ADMIN_PROVISION_KEY } from '../constants';
+import posthog, { isPostHogConfigured } from '../posthog';
 
 export interface RegisteredUser {
   id: string;
@@ -313,6 +314,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [googleToken, setGoogleToken] = useState<string | null>(null);
+  const identifiedUserId = useRef<string | null>(null);
+
+  useEffect(() => {
+    const distinctId = typeof user?.uid === 'string' ? user.uid : '';
+    const userEmail = typeof user?.email === 'string' ? user.email.toLowerCase() : '';
+    const profileEmail = profile?.email?.toLowerCase();
+
+    // Wait until the profile belongs to the authenticated user so a direct account
+    // switch cannot attach the previous user's person properties to the new UID.
+    if (!distinctId || !profile || !userEmail || profileEmail !== userEmail || identifiedUserId.current === distinctId) {
+      return;
+    }
+
+    if (isPostHogConfigured) {
+      if (identifiedUserId.current) {
+        posthog.reset();
+      }
+
+      posthog.identify(distinctId, {
+        email: profile.email,
+        name: profile.name || user.displayName,
+        role: profile.role,
+        subscribed: profile.subscribed,
+      });
+    }
+
+    identifiedUserId.current = distinctId;
+  }, [profile, user]);
 
   useEffect(() => {
     // Purge any legacy demo or test data before restoring session
@@ -909,6 +938,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
+    if (isPostHogConfigured) {
+      posthog.reset();
+    }
+    identifiedUserId.current = null;
+
     localStorage.removeItem('raihan_active_user');
     localStorage.removeItem('raihan_active_profile');
     try {

@@ -24,6 +24,7 @@ import {
 import { useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { db } from '../firebase';
+import posthog, { isPostHogConfigured } from '../posthog';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { 
   getLocalPrescriptions, 
@@ -648,6 +649,14 @@ function AddPrescriptionModal({ onClose }: { onClose: () => void }) {
         })),
         instructions: formData.notes
       });
+
+      if (isPostHogConfigured) {
+        posthog.capture('prescription_issued', {
+          entry_mode: mode,
+          medication_count: formData.medications.length,
+          has_instructions: Boolean(formData.notes.trim()),
+        });
+      }
 
       setSuccess(true);
       setTimeout(() => onClose(), 1500);

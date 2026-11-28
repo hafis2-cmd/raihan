@@ -33,6 +33,7 @@ import {
   HelpCircle
 } from 'lucide-react';
 import { useAuth, getRegisteredPatients } from '../context/AuthContext';
+import posthog, { isPostHogConfigured } from '../posthog';
 import { 
   CLINIC_UPI_CONFIG,
   ConsultationInvoice,
@@ -920,6 +921,12 @@ function PatientPaymentModal({
         profile?.email || user?.email || '',
         user?.token
       );
+      if (isPostHogConfigured) {
+        posthog.capture('payment_submission_created', {
+          payment_app: paymentApp,
+          has_screenshot: Boolean(screenshotData),
+        });
+      }
       onSuccess(result.invoice);
     } catch (err: any) {
       setError(err.message || "Failed to submit payment details.");
@@ -1207,6 +1214,11 @@ function DentistVerifyModal({
         profile?.email || user?.email || '',
         user?.token
       );
+      if (isPostHogConfigured) {
+        posthog.capture('payment_verified', {
+          has_verification_note: Boolean(notes.trim()),
+        });
+      }
       onVerified(result.receipt);
     } catch (err: any) {
       setError(err.message || "Failed to verify payment.");
@@ -1542,6 +1554,13 @@ function AssignFeeModal({
         profile?.email || user?.email || '',
         user?.token
       );
+      if (isPostHogConfigured) {
+        posthog.capture('consultation_fee_assigned', {
+          amount: numAmount,
+          has_due_date: Boolean(dueDate),
+          linked_to_appointment: Boolean(selectedAppointmentId),
+        });
+      }
       onAssigned(newInv);
     } catch (err: any) {
       setError(err.message || "Failed to assign consultation fee.");

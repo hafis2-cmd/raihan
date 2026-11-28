@@ -53,6 +53,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth, getRegisteredDentists, getRegisteredUsers } from '../context/AuthContext';
 import { useConfirmation } from '../context/ConfirmationContext';
 import { db, isFirebaseConfigured } from '../firebase';
+import posthog, { isPostHogConfigured } from '../posthog';
 import { 
   collection, 
   query, 
@@ -288,6 +289,13 @@ export default function Appointments() {
         reason: bookingReason.trim()
       });
 
+      if (isPostHogConfigured) {
+        posthog.capture('appointment_requested', {
+          consultation_type: 'on_site',
+          booking_channel: 'patient_portal',
+        });
+      }
+
       // Clear modal & switch to Pending Requests Tab
       setShowBookingModal(false);
       setPatientActiveTab('pending');
@@ -314,6 +322,9 @@ export default function Appointments() {
     if (!isConfirmed) return;
 
     await cancelAppointment(appId, 'Patient', profile?.email || '');
+    if (isPostHogConfigured) {
+      posthog.capture('appointment_cancelled', { cancelled_by: 'patient' });
+    }
     loadAllData();
   };
 
@@ -323,6 +334,9 @@ export default function Appointments() {
     setIsSubmittingDecision(true);
     try {
       await acceptAppointment(appId);
+      if (isPostHogConfigured) {
+        posthog.capture('appointment_accepted', { decided_by: 'dentist' });
+      }
       loadAllData();
     } catch (err) {
       console.error("Doctor accept error:", err);
@@ -341,6 +355,9 @@ export default function Appointments() {
     setIsSubmittingDecision(true);
     try {
       await rejectAppointment(rejectingAppt.id, rejectionReason.trim());
+      if (isPostHogConfigured) {
+        posthog.capture('appointment_rejected', { decided_by: 'dentist' });
+      }
       setRejectingAppt(null);
       setRejectionReason('');
       loadAllData();
@@ -353,6 +370,9 @@ export default function Appointments() {
 
   const handleDoctorComplete = async (appId: string) => {
     await completeAppointment(appId);
+    if (isPostHogConfigured) {
+      posthog.capture('appointment_completed', { completed_by: 'dentist' });
+    }
     loadAllData();
   };
 
@@ -383,6 +403,13 @@ export default function Appointments() {
       setAvailError(res.error || 'Failed to add slot.');
     } else {
       setAvailSuccess(`Slot added for ${formatted} on ${availDate}.`);
+      if (isPostHogConfigured) {
+        posthog.capture('availability_slots_added', {
+          creation_method: 'single',
+          slot_count: 1,
+          duration_minutes: availDuration,
+        });
+      }
       loadAllData();
       setTimeout(() => setAvailSuccess(''), 3000);
     }
@@ -411,6 +438,14 @@ export default function Appointments() {
     });
 
     setAvailSuccess(`Generated ${added} available slots for ${availDate}${skipped > 0 ? ` (${skipped} existing skipped)` : ''}.`);
+    if (added > 0 && isPostHogConfigured) {
+      posthog.capture('availability_slots_added', {
+        creation_method: 'batch',
+        slot_block: block,
+        slot_count: added,
+        duration_minutes: availDuration,
+      });
+    }
     loadAllData();
     setTimeout(() => setAvailSuccess(''), 3500);
   };
