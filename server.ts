@@ -20,7 +20,12 @@ import {
   requireAdmin, 
   ADMIN_KEY 
 } from "./auth.middleware";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI as GoogleGenAIClient, Type } from "@google/genai";
+import { GoogleGenAI as PostHogGoogleGenAI } from "@posthog/ai/gemini";
+import { PostHog } from "posthog-node";
+import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http";
+import { resourceFromAttributes } from "@opentelemetry/resources";
+import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,21 +40,101 @@ function handleDatabaseError(error: unknown, operationType: string, path: string
   throw new Error(JSON.stringify(errInfo));
 }
 
-let aiInstance: GoogleGenAI | null = null;
-function getGeminiClient(): GoogleGenAI {
+const posthogKey = process.env.VITE_POSTHOG_KEY;
+const posthogHost = process.env.VITE_POSTHOG_HOST;
+const posthog = posthogKey && posthogHost
+  ? new PostHog(posthogKey, { host: posthogHost, privacyMode: false })
+  : null;
+const posthogLogProvider = posthogKey && posthogHost
+  ? new LoggerProvider({
+      resource: resourceFromAttributes({
+        "service.name": "raihan-api",
+        "deployment.environment": process.env.NODE_ENV || "development",
+      }),
+      processors: [
+        new BatchLogRecordProcessor({
+          exporter: new OTLPLogExporter({
+            url: new URL("/i/v1/logs", posthogHost).toString(),
+            headers: { Authorization: `Bearer ${posthogKey}` },
+          }),
+        }),
+      ],
+    })
+  : null;
+const posthogLog = posthogLogProvider?.getLogger("raihan-posthog-log-export");
+
+function emitPostHogLog(
+  severityText: "INFO" | "WARN" | "ERROR",
+  body: string,
+  attributes: Record<string, string | number | boolean>,
+) {
+  try {
+    posthogLog?.emit({ severityText, body, attributes });
+  } catch {
+    // Log delivery must never affect the application's request handling.
+  }
+}
+
+let posthogLogsShuttingDown = false;
+async function shutdownPostHogLogs() {
+  if (!posthogLogProvider || posthogLogsShuttingDown) return;
+
+  posthogLogsShuttingDown = true;
+  await Promise.race([
+    posthogLogProvider.shutdown(),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]);
+}
+
+async function shutdownPostHogTelemetry() {
+  await Promise.allSettled([
+    posthog ? posthog.shutdown(3000) : Promise.resolve(),
+    shutdownPostHogLogs(),
+  ]);
+}
+
+if (!posthog && process.env.NODE_ENV !== "production") {
+  if (!posthogKey) {
+    console.warn("VITE_POSTHOG_KEY variable required by PostHog is missing or un-configured, this causes events to be silently missed. This error stops appearing once VITE_POSTHOG_KEY is configured");
+  }
+  if (!posthogHost) {
+    console.warn("VITE_POSTHOG_HOST variable required by PostHog is missing or un-configured, this causes events to be silently missed. This error stops appearing once VITE_POSTHOG_HOST is configured");
+  }
+}
+
+const geminiSessionId = `server-${process.pid}`;
+type GeminiClient = GoogleGenAIClient | PostHogGoogleGenAI;
+let aiInstance: GeminiClient | null = null;
+
+function getGeminiPostHogContext(req: AuthenticatedRequest) {
+  if (!posthog) return {};
+
+  return {
+    posthogTraceId: crypto.randomUUID(),
+    ...(req.user?.uid ? { posthogDistinctId: req.user.uid } : {}),
+    posthogProperties: { $ai_session_id: geminiSessionId }
+  };
+}
+
+function getGeminiClient(): GeminiClient {
   if (!aiInstance) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       throw new Error("GEMINI_API_KEY environment variable is required");
     }
-    aiInstance = new GoogleGenAI({
+
+    const clientOptions = {
       apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
         }
       }
-    });
+    };
+
+    aiInstance = posthog
+      ? new PostHogGoogleGenAI({ ...clientOptions, posthog })
+      : new GoogleGenAIClient(clientOptions);
   }
   return aiInstance;
 }
@@ -1570,7 +1655,7 @@ async function startServer() {
   });
 
   // Profile Explanation Endpoint - Safely Proxied Server-Side
-  app.post("/api/gemini/profile-explanation", async (req, res) => {
+  app.post("/api/gemini/profile-explanation", async (req: AuthenticatedRequest, res) => {
     const { profile } = req.body;
     if (!profile) {
       return res.status(400).json({ error: "Profile data is required" });
@@ -1623,7 +1708,8 @@ Impact score should be between -1 (high risk/negative influence) and 1 (protecti
             },
             required: ['summary', 'features']
           }
-        }
+        },
+        ...getGeminiPostHogContext(req)
       });
 
       res.json(JSON.parse(response.text || "{}"));
@@ -1660,7 +1746,7 @@ Impact score should be between -1 (high risk/negative influence) and 1 (protecti
   });
 
   // Chat / AI Assistant Endpoint - Safely Proxied Server-Side
-  app.post("/api/gemini/chat", async (req, res) => {
+  app.post("/api/gemini/chat", async (req: AuthenticatedRequest, res) => {
     const { userMessage, history } = req.body;
     if (!userMessage) {
       return res.status(400).json({ error: "userMessage is required" });
@@ -1708,18 +1794,27 @@ User Context: The user is chatting with you in a secure medical portal.`;
           systemInstruction,
           maxOutputTokens: 2048,
           temperature: 0.5,
-        }
+        },
+        ...getGeminiPostHogContext(req)
       });
 
+      emitPostHogLog("INFO", "gemini_chat_completed", {
+        event: "gemini_chat_completed",
+        model,
+      });
       res.json({ text: response.text || "I'm sorry, I couldn't process that request." });
     } catch (err: any) {
+      emitPostHogLog("ERROR", "gemini_chat_failed", {
+        event: "gemini_chat_failed",
+        model: "gemini-3.5-flash",
+      });
       console.error("Health AI Assistant server-side error:", err);
       res.json({ text: "I am experiencing high request volume right now. Under my standard clinical offline fallback mode: Please monitor your physical symptom presentation closely, write down active triggers, and consult your professional primary physician for localized hands-on testing." });
     }
   });
 
   // Triage Next Question Endpoint
-  app.post("/api/gemini/triage/next-question", async (req, res) => {
+  app.post("/api/gemini/triage/next-question", async (req: AuthenticatedRequest, res) => {
     const { category, initialSymptom, history } = req.body;
     if (!category || !initialSymptom) {
       return res.status(400).json({ error: "Category and initialSymptom are required" });
@@ -1773,7 +1868,8 @@ Given a disease category, an initial symptom complaint, and any existing chat hi
             },
             required: ["question", "options", "canDescribe"]
           }
-        }
+        },
+        ...getGeminiPostHogContext(req)
       });
 
       res.json(JSON.parse(response.text || "{}"));
@@ -1826,7 +1922,7 @@ Given a disease category, an initial symptom complaint, and any existing chat hi
   });
 
   // Analyze Symptoms Endpoint
-  app.post("/api/gemini/analyze", async (req, res) => {
+  app.post("/api/gemini/analyze", async (req: AuthenticatedRequest, res) => {
     const { category, symptoms, image, testValuesString, triageHistory } = req.body;
     
     // Increment tracking stats
@@ -1908,7 +2004,8 @@ Given a disease category, an initial symptom complaint, and any existing chat hi
             },
             required: ["condition", "confidence_score", "explanation", "feature_importance", "recommendations"]
           }
-        }
+        },
+        ...getGeminiPostHogContext(req)
       });
 
       res.json(JSON.parse(response.text || "{}"));
@@ -1991,7 +2088,7 @@ Given a disease category, an initial symptom complaint, and any existing chat hi
   });
 
   // OCR Endpoint
-  app.post("/api/gemini/ocr", async (req, res) => {
+  app.post("/api/gemini/ocr", async (req: AuthenticatedRequest, res) => {
     const { image, category } = req.body;
     if (!image) {
       return res.status(400).json({ error: "Image is required" });
@@ -2030,7 +2127,8 @@ Given a disease category, an initial symptom complaint, and any existing chat hi
         config: {
           systemInstruction,
           responseMimeType: "application/json",
-        }
+        },
+        ...getGeminiPostHogContext(req)
       });
 
       res.json(JSON.parse(response.text || '{}'));
@@ -2080,7 +2178,7 @@ Given a disease category, an initial symptom complaint, and any existing chat hi
   });
 
   // Pharmacies Search Endpoint
-  app.post("/api/gemini/pharmacies", async (req, res) => {
+  app.post("/api/gemini/pharmacies", async (req: AuthenticatedRequest, res) => {
     const { location } = req.body;
     if (!location) {
       return res.status(400).json({ error: "Location is required" });
@@ -2118,7 +2216,8 @@ Given a disease category, an initial symptom complaint, and any existing chat hi
               required: ["name", "address", "lat", "lng"]
             }
           }
-        }
+        },
+        ...getGeminiPostHogContext(req)
       });
 
       res.json(JSON.parse(response.text || "[]"));
@@ -2347,7 +2446,17 @@ Given a disease category, an initial symptom complaint, and any existing chat hi
   }
 
   app.listen(PORT, "0.0.0.0", () => {
+    emitPostHogLog("INFO", "server_started", {
+      event: "server_started",
+      port: PORT,
+    });
     console.log(`Server running on http://localhost:${PORT}`);
+  });
+}
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    void shutdownPostHogTelemetry().finally(() => process.exit(0));
   });
 }
 

@@ -16,6 +16,7 @@ import {
   CreditCard
 } from 'lucide-react';
 import { useAuth, getRegisteredPatients, getRegisteredUsers } from '../context/AuthContext';
+import posthog, { isPostHogConfigured } from '../posthog';
 import { 
   DentalConsultation, 
   DentalTreatmentCategory, 
@@ -165,6 +166,14 @@ export default function Consultations() {
         next_visit_date: formNextVisit || undefined,
         treatment_cost: Number(formCost) || 0
       });
+
+      if (isPostHogConfigured) {
+        posthog.capture('consultation_recorded', {
+          has_follow_up_instructions: Boolean(formFollowUp.trim()),
+          has_next_visit: Boolean(formNextVisit),
+          has_treatment_fee: Number(formCost) > 0,
+        });
+      }
 
       setShowAddModal(false);
       setFormComplaints('');
